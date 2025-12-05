@@ -14,8 +14,10 @@ from io import BytesIO
 import io
 import fitz  # PyMuPDF for PDF image extraction
 from PIL import Image 
+
 # Load environment variables from .env file
 load_dotenv()
+
 # Configure logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -36,19 +38,25 @@ from langchain_community.document_loaders import (
 from langchain_community.vectorstores import FAISS
 from langchain_core.documents import Document
 
-# Embeddings and LLM
+# Embeddings and LLM - FIXED FOR LANGCHAIN 0.3+
 from langchain_groq import ChatGroq
-from langchain_community.embeddings import HuggingFaceEmbeddings
-from langchain.chains import RetrievalQA, LLMChain
-from langchain.prompts import PromptTemplate
-from langchain.callbacks.streaming_stdout import StreamingStdOutCallbackHandler
-from langchain.chains.summarize import load_summarize_chain
+from langchain_huggingface import HuggingFaceEmbeddings
+from langchain_core.prompts import PromptTemplate, ChatPromptTemplate
+from langchain_core.callbacks import StreamingStdOutCallbackHandler
+from langchain_core.runnables import RunnablePassthrough
+from langchain_core.output_parsers import StrOutputParser
+from langchain.chains.summarize import load_summarize_chain  # ADD THIS LINE
+
 
 # For flowchart generation
 import matplotlib.pyplot as plt
 import networkx as nx
 from matplotlib.patches import FancyArrowPatch
 import numpy as np
+
+# For similarity calculation (used in find_relevant_images function)
+from sklearn.metrics.pairwise import cosine_similarity
+
 
 # Configure page
 st.set_page_config(
@@ -83,7 +91,7 @@ if "cache_dir" not in st.session_state:
 if "learning_style" not in st.session_state:
     st.session_state.learning_style = "Standard"
 # Get the key (works for both .env and secrets.toml)
-    GROQ_API_KEY = os.getenv("GROQ_API_KEY") or st.secrets.get("GROQ_API_KEY")
+GROQ_API_KEY = os.getenv("GROQ_API_KEY") or st.secrets.get("GROQ_API_KEY")
 
 if not GROQ_API_KEY:
     st.sidebar.error("⚠️ GROQ_API_KEY not found. Please set it in .env (local) or secrets.toml (cloud).")
@@ -515,7 +523,7 @@ def get_learning_style_prompt(learning_style):
     }
     
     return styles.get(learning_style, "")
-# Enhanced function to perform QA with visual elements for visual learners
+# Updated perform_qa_with_images function for LangChain 0.3+
 def perform_qa_with_images(question, vector_store, k=4, learning_style="Standard"):
     """Perform question answering using RAG with learning style adaptation and semantic image search"""
     llm = initialize_llm()
@@ -566,34 +574,31 @@ def perform_qa_with_images(question, vector_store, k=4, learning_style="Standard
     Answer:
     """
     
-    QA_PROMPT = PromptTemplate(
-        template=qa_template, 
-        input_variables=["context", "question"]
+    prompt = ChatPromptTemplate.from_template(qa_template)
+    
+    # Create the chain using LCEL (LangChain Expression Language)
+    def format_docs(docs):
+        return "\n\n".join([d.page_content for d in docs])
+    
+    rag_chain = (
+        {"context": retriever | format_docs, "question": RunnablePassthrough()}
+        | prompt
+        | llm
+        | StrOutputParser()
     )
     
-    chain_type_kwargs = {"prompt": QA_PROMPT}
+    # Get the answer
+    result = rag_chain.invoke(question)
     
-    qa = RetrievalQA.from_chain_type(
-        llm=llm,
-        chain_type="stuff",
-        retriever=retriever,
-        chain_type_kwargs=chain_type_kwargs,
-        return_source_documents=True
-    )
-    
-    result = qa({"query": question})
+    # Get source documents manually
+    source_documents = retriever.get_relevant_documents(question)
     
     # Extract source information
     sources = []
-    source_documents = []
-    try:
-        for doc in result.get("source_documents", []):
-            source_documents.append(doc)
-            if "source" in doc.metadata:
-                if doc.metadata["source"] not in sources:
-                    sources.append(doc.metadata["source"])
-    except:
-        pass
+    for doc in source_documents:
+        if "source" in doc.metadata:
+            if doc.metadata["source"] not in sources:
+                sources.append(doc.metadata["source"])
     
     # Find semantically relevant images
     relevant_images = []
@@ -635,7 +640,7 @@ def perform_qa_with_images(question, vector_store, k=4, learning_style="Standard
             unique_images.append(img)
     
     return {
-        "answer": result.get("result", "No answer generated"),
+        "answer": result,
         "sources": sources,
         "relevant_images": unique_images,
         "flowchart": flowchart_result
@@ -803,8 +808,8 @@ def generate_flowchart(vector_store):
             """
         )
         
-        chain = LLMChain(llm=llm, prompt=diagram_prompt)
-        result = chain.run(text="\n\n".join([doc.page_content for doc in docs]))
+        chain = diagram_prompt | llm | StrOutputParser()
+        result = chain.invoke({"text": "\n\n".join([doc.page_content for doc in docs])})
         
         return {
             "type": "description",
@@ -842,8 +847,10 @@ def generate_flowchart(vector_store):
             """
         )
         
-        chain = LLMChain(llm=llm, prompt=flowchart_prompt)
-        result = chain.run(text=combined_text)
+        chain = flowchart_prompt | llm | StrOutputParser()
+
+        result = chain.invoke({"text": combined_text})
+
         
         try:
             import json
@@ -921,6 +928,7 @@ def create_flowchart_image(flowchart_data):
 
 
 import re
+# Updated keyword extraction function for LangChain 0.3+
 def extract_keywords(vector_store, num_keywords=10):
     """Extract key topics/keywords from the documents"""
     llm = initialize_llm()
@@ -934,19 +942,17 @@ def extract_keywords(vector_store, num_keywords=10):
     combined_text = "\n\n".join([doc.page_content for doc in docs])
 
     # Create prompt for keyword extraction with clear formatting instructions
-    keyword_prompt = PromptTemplate(
-        input_variables=["text", "num_keywords"],
-        template="""
+    keyword_prompt = ChatPromptTemplate.from_template("""
         Extract exactly {num_keywords} important keywords or key phrases from the following text.
         Return ONLY the keywords, one per line, with no numbering, explanations, or additional text.
 
         TEXT: {text}
         KEYWORDS:
-        """
-    )
+        """)
     
-    chain = LLMChain(llm=llm, prompt=keyword_prompt)
-    result = chain.run(text=combined_text, num_keywords=num_keywords)
+    # Create chain using LCEL
+    chain = keyword_prompt | llm | StrOutputParser()
+    result = chain.invoke({"text": combined_text, "num_keywords": num_keywords})
 
     # Clean and format the keywords
     cleaned_result = result.strip()
@@ -987,10 +993,11 @@ def extract_keywords(vector_store, num_keywords=10):
     if len(unique_keywords) > 1:
         return unique_keywords[1:]  # Return all except the first keyword
     return unique_keywords  # Return the list if it has one or no keywords
-
     
     # Ensure we return exactly num_keywords if possible
     return unique_keywords[:num_keywords]
+
+
 def analyze_sentiment(vector_store):
     """Analyze the overall sentiment of the documents"""
     llm = initialize_llm()
@@ -1004,9 +1011,7 @@ def analyze_sentiment(vector_store):
     combined_text = "\n\n".join([doc.page_content for doc in docs])
     
     # Create prompt for sentiment analysis
-    sentiment_prompt = PromptTemplate(
-        input_variables=["text"],
-        template="""
+    sentiment_prompt = ChatPromptTemplate.from_template("""
         Analyze the sentiment of the following text. Determine if it is:
         1. Strongly Positive
         2. Positive
@@ -1020,15 +1025,16 @@ def analyze_sentiment(vector_store):
         {text}
         
         SENTIMENT ANALYSIS:
-        """
-    )
+        """)
     
-    chain = LLMChain(llm=llm, prompt=sentiment_prompt)
-    result = chain.run(text=combined_text)
+    # Create chain using LCEL
+    chain = sentiment_prompt | llm | StrOutputParser()
+    result = chain.invoke({"text": combined_text})
     
     return result
 
-# Add this new function to generate proper hierarchical flowcharts
+
+# Updated generate_hierarchical_flowchart function for LangChain 0.3+
 def generate_hierarchical_flowchart(vector_store, question):
     """Generate a hierarchical flowchart based on document content and question"""
     llm = initialize_llm()
@@ -1041,9 +1047,7 @@ def generate_hierarchical_flowchart(vector_store, question):
     # Combine document contents
     combined_text = "\n\n".join([doc.page_content for doc in docs])
     
-    flowchart_prompt = PromptTemplate(
-        input_variables=["text", "question"],
-        template="""
+    flowchart_prompt = ChatPromptTemplate.from_template("""
         Analyze the following text and the user's question. Create a hierarchical flowchart or concept map showing the key concepts and their relationships.
 
         User question: {question}
@@ -1067,11 +1071,11 @@ def generate_hierarchical_flowchart(vector_store, question):
         }}
         
         Only provide the JSON with no other text or explanation.
-        """
-    )
+        """)
     
-    chain = LLMChain(llm=llm, prompt=flowchart_prompt)
-    result = chain.run(text=combined_text, question=question)
+    # Create chain using LCEL
+    chain = flowchart_prompt | llm | StrOutputParser()
+    result = chain.invoke({"text": combined_text, "question": question})
     
     try:
         import json
@@ -1094,7 +1098,11 @@ def generate_hierarchical_flowchart(vector_store, question):
         plt.title(flowchart_data["title"], fontsize=16)
         
         # Use hierarchical layout
-        pos = nx.nx_pydot.graphviz_layout(G, prog="dot")
+        try:
+            pos = nx.nx_pydot.graphviz_layout(G, prog="dot")
+        except:
+            # Fallback to spring layout if graphviz is not available
+            pos = nx.spring_layout(G, seed=42)
         
         # Draw nodes
         nx.draw_networkx_nodes(G, pos, node_size=2000, node_color="lightblue", alpha=0.8)
@@ -1125,6 +1133,9 @@ def generate_hierarchical_flowchart(vector_store, question):
     except Exception as e:
         print(f"Error generating flowchart: {str(e)}")
         return None
+
+# Updated perform_custom_analysis function for LangChain 0.3+
+# Updated perform_custom_analysis function for LangChain 0.3+
 def perform_custom_analysis(analysis_type, vector_store, learning_style="Standard"):
     """
     Perform custom analysis based on the selected analysis type
@@ -1274,18 +1285,15 @@ def perform_custom_analysis(analysis_type, vector_store, learning_style="Standar
         prompt_template = analysis_prompts.get(analysis_type, analysis_prompts["Key Themes Analysis"])
         
         # Create the prompt
-        prompt = PromptTemplate(
-            input_variables=["text", "learning_style_instructions", "visual_instructions"],
-            template=prompt_template
-        )
+        prompt = ChatPromptTemplate.from_template(prompt_template)
         
-        # Create and run the chain
-        chain = LLMChain(llm=llm, prompt=prompt)
-        result = chain.run(
-            text=combined_text,
-            learning_style_instructions=learning_style_instructions,
-            visual_instructions=visual_instructions
-        )
+        # Create and run the chain using LCEL
+        chain = prompt | llm | StrOutputParser()
+        result = chain.invoke({
+            "text": combined_text,
+            "learning_style_instructions": learning_style_instructions,
+            "visual_instructions": visual_instructions
+        })
         
         # Generate flowchart for visual learners
         flowchart_result = None
@@ -1320,6 +1328,20 @@ def perform_custom_analysis(analysis_type, vector_store, learning_style="Standar
             "flowchart": None,
             "analysis_type": analysis_type
         }
+# Then in your chat processing, utilize the memory
+def process_chat_with_rag(user_input, vector_store, memory):
+    llm = initialize_llm()
+    retriever = vector_store.as_retriever(search_kwargs={"k": 4})
+    
+    qa = ConversationalRetrievalChain.from_llm(
+        llm=llm,
+        retriever=retriever,
+        memory=memory
+    )
+    
+    result = qa({"question": user_input})
+    return result
+
 # Main Navigation Menu using native Streamlit components
 tabs = st.tabs(["📄 Upload", "🔍 Q&A", "📝 Summarize", "📊 Analyze"])
 
@@ -1421,7 +1443,6 @@ with tabs[0]:
                     # Clear progress indicators
                     progress_text.empty()
                     progress_bar.empty()
-
     
     # Display status of processed documents
     if st.session_state.document_sources:
@@ -1440,21 +1461,6 @@ with tabs[0]:
     
     else:
         st.write("No documents processed yet. Please upload and process some documents.")
-
-
-# Then in your chat processing, utilize the memory
-def process_chat_with_rag(user_input, vector_store, memory):
-    llm = initialize_llm()
-    retriever = vector_store.as_retriever(search_kwargs={"k": 4})
-    
-    qa = ConversationalRetrievalChain.from_llm(
-        llm=llm,
-        retriever=retriever,
-        memory=memory
-    )
-    
-    result = qa({"question": user_input})
-    return result
 # Q&A Page
 with tabs[1]:
     st.title("🔍 Question & Answer")
@@ -1827,8 +1833,8 @@ with tabs[3]:
                     template=analysis_prompts[selected_analysis]
                 )
                 
-                chain = LLMChain(llm=llm, prompt=selected_prompt)
-                result = chain.run(text=combined_text)
+                chain = selected_prompt | llm | StrOutputParser()
+                result = chain.invoke({"text": combined_text})
                 
                 # Display results
                 st.markdown(f"### {selected_analysis} Results")
